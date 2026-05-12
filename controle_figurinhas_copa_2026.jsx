@@ -1,4 +1,15 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import {
+  browserLocalPersistence,
+  createUserWithEmailAndPassword,
+  getRedirectResult,
+  onAuthStateChanged,
+  setPersistence,
+  signInWithEmailAndPassword,
+  signInWithPopup,
+  signOut,
+} from "firebase/auth";
+import { doc, getDoc, serverTimestamp, setDoc } from "firebase/firestore";
 import {
   CheckCircle2,
   ChevronDown,
@@ -6,18 +17,23 @@ import {
   Copy,
   Download,
   FileText,
+  LogIn,
+  LogOut,
   Minus,
   Plus,
   RotateCcw,
   Search,
   ShieldCheck,
   Upload,
+  UserPlus,
 } from "lucide-react";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
+import { auth, db, googleProvider, isFirebaseConfigured } from "@/firebase";
 import "./src/album.css";
 
 const STORAGE_KEY = "album-copa-2026-grupos-v2";
+const ALBUM_DOC_ID = "copa-2026";
 
 const GROUPS = [
   {
@@ -148,6 +164,22 @@ const GROUPS = [
       { name: "Panama", prefix: "PAN", flag: "🇵🇦", color: "#1f5aa6", qty: 20 },
     ],
   },
+  {
+    id: "Coca-Cola",
+    label: "Coca-Cola",
+    teams: [
+      {
+        name: "Coca-Cola",
+        prefix: "CC",
+        flag: "CC",
+        color: "#e51b23",
+        stickers: Array.from({ length: 14 }, (_, index) => ({
+          id: `CC${index + 1}`,
+          prefix: "CC",
+        })),
+      },
+    ],
+  },
 ];
 
 const ALL_TEAMS = GROUPS.flatMap((group) => group.teams.map((team) => ({ ...team, groupId: group.id })));
@@ -206,6 +238,23 @@ function mergeSavedWithBase(saved) {
   });
 }
 
+function readLocalAlbum() {
+  try {
+    const saved = localStorage.getItem(STORAGE_KEY);
+    return saved ? mergeSavedWithBase(JSON.parse(saved)) : buildAlbum();
+  } catch {
+    return buildAlbum();
+  }
+}
+
+function getPersistedStickers(stickers) {
+  return stickers.map((sticker) => ({
+    id: sticker.id,
+    have: Boolean(sticker.have),
+    duplicates: Number(sticker.duplicates || 0),
+  }));
+}
+
 function normalizeText(value) {
   return value
     .toLowerCase()
@@ -217,15 +266,66 @@ function getTeamByName(name) {
   return ALL_TEAMS.find((team) => team.name === name);
 }
 
+function getAuthErrorMessage(error, fallback) {
+  const code = error?.code;
+  const detail = error?.customData?.reason || error?.message;
+
+  if (code === "auth/unauthorized-domain") {
+    return "Dominio nao autorizado no Firebase. Adicione localhost e 127.0.0.1 em Authentication > Settings > Authorized domains.";
+  }
+
+  if (code === "auth/operation-not-allowed") {
+    return "Metodo de login desativado no Firebase. Habilite Email/Password e Google em Authentication > Sign-in method.";
+  }
+
+  if (code === "auth/email-already-in-use") {
+    return "Este email ja tem uma conta.";
+  }
+
+  if (code === "auth/weak-password") {
+    return "A senha precisa ter pelo menos 6 caracteres.";
+  }
+
+  if (code === "auth/popup-closed-by-user") {
+    return "Login com Google cancelado antes de concluir.";
+  }
+
+  if (code === "auth/invalid-credential") {
+    return "Email ou senha invalidos.";
+  }
+
+  if (code) return `${fallback} (${code})`;
+  return detail ? `${fallback}: ${detail}` : fallback;
+}
+
+function getFirestoreErrorMessage(error, fallback) {
+  const code = error?.code;
+
+  if (code === "permission-denied") {
+    return "Sem permissao para salvar. Verifique as regras do Firestore para liberar users/{uid}/albums/{albumId}.";
+  }
+
+  if (code === "unavailable") {
+    return "Firestore indisponivel agora. Tente novamente em alguns segundos.";
+  }
+
+  if (code === "not-found") {
+    return "Firestore nao encontrado. Crie o Firestore Database no Firebase Console.";
+  }
+
+  return code ? `${fallback} (${code})` : fallback;
+}
+
 export default function AlbumCopa2026App() {
-  const [stickers, setStickers] = useState(() => {
-    try {
-      const saved = localStorage.getItem(STORAGE_KEY);
-      return saved ? mergeSavedWithBase(JSON.parse(saved)) : buildAlbum();
-    } catch {
-      return buildAlbum();
-    }
-  });
+  const [user, setUser] = useState(null);
+  const [authLoading, setAuthLoading] = useState(isFirebaseConfigured);
+  const [albumLoaded, setAlbumLoaded] = useState(false);
+  const [authMode, setAuthMode] = useState("login");
+  const [authForm, setAuthForm] = useState({ email: "", password: "" });
+  const [authError, setAuthError] = useState("");
+  const [saveStatus, setSaveStatus] = useState("");
+  const saveTimer = useRef(null);
+  const [stickers, setStickers] = useState(readLocalAlbum);
 
   const [query, setQuery] = useState("");
   const [groupFilter, setGroupFilter] = useState("Todos");
@@ -234,8 +334,74 @@ export default function AlbumCopa2026App() {
   const [openGroups, setOpenGroups] = useState(() => new Set(GROUPS.map((group) => group.id)));
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(stickers));
-  }, [stickers]);
+    if (!isFirebaseConfigured || !auth || !db) return undefined;
+
+    setPersistence(auth, browserLocalPersistence).catch((error) => {
+      setAuthError(getAuthErrorMessage(error, "Nao foi possivel preparar o login."));
+    });
+
+    getRedirectResult(auth).catch((error) => {
+      setAuthError(getAuthErrorMessage(error, "Nao foi possivel entrar com o Google."));
+    });
+
+    return onAuthStateChanged(auth, async (nextUser) => {
+      setUser(nextUser);
+
+      if (!nextUser) {
+        setAlbumLoaded(false);
+        setStickers(buildAlbum());
+        setAuthLoading(false);
+        return;
+      }
+
+      setAuthError("");
+      setAuthLoading(true);
+      setAlbumLoaded(false);
+
+      try {
+        const albumRef = doc(db, "users", nextUser.uid, "albums", ALBUM_DOC_ID);
+        const snapshot = await getDoc(albumRef);
+
+        if (snapshot.exists() && Array.isArray(snapshot.data().stickers)) {
+          setStickers(mergeSavedWithBase(snapshot.data().stickers));
+        } else {
+          const migrated = readLocalAlbum();
+          setStickers(migrated);
+          await setDoc(albumRef, { stickers: getPersistedStickers(migrated), updatedAt: serverTimestamp() }, { merge: true });
+          localStorage.removeItem(STORAGE_KEY);
+        }
+
+        setAlbumLoaded(true);
+      } catch (error) {
+        setSaveStatus(getFirestoreErrorMessage(error, "Nao foi possivel carregar seu album."));
+        setAlbumLoaded(true);
+      } finally {
+        setAuthLoading(false);
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!user || !albumLoaded || !db) return undefined;
+
+    window.clearTimeout(saveTimer.current);
+
+    saveTimer.current = window.setTimeout(async () => {
+      try {
+        setSaveStatus("Salvando...");
+        await setDoc(
+          doc(db, "users", user.uid, "albums", ALBUM_DOC_ID),
+          { stickers: getPersistedStickers(stickers), updatedAt: serverTimestamp() },
+          { merge: true }
+        );
+        setSaveStatus("Salvo na conta");
+      } catch (error) {
+        setSaveStatus(getFirestoreErrorMessage(error, "Erro ao salvar"));
+      }
+    }, 500);
+
+    return () => window.clearTimeout(saveTimer.current);
+  }, [stickers, user, albumLoaded]);
 
   const availableTeams = useMemo(() => {
     const teams = groupFilter === "Todos" ? ALL_TEAMS : ALL_TEAMS.filter((team) => team.groupId === groupFilter);
@@ -356,6 +522,42 @@ export default function AlbumCopa2026App() {
     reader.readAsText(file);
   }
 
+  async function submitAuth(event) {
+    event.preventDefault();
+    if (!auth) return;
+
+    setAuthError("");
+
+    try {
+      if (authMode === "signup") {
+        await createUserWithEmailAndPassword(auth, authForm.email, authForm.password);
+      } else {
+        await signInWithEmailAndPassword(auth, authForm.email, authForm.password);
+      }
+    } catch (error) {
+      setAuthError(
+        getAuthErrorMessage(error, authMode === "signup" ? "Nao foi possivel criar a conta." : "Email ou senha invalidos.")
+      );
+    }
+  }
+
+  async function signInWithGoogle() {
+    if (!auth) return;
+
+    setAuthError("");
+
+    try {
+      await signInWithPopup(auth, googleProvider);
+    } catch (error) {
+      setAuthError(getAuthErrorMessage(error, "Nao foi possivel entrar com o Google."));
+    }
+  }
+
+  async function logout() {
+    if (!auth) return;
+    await signOut(auth);
+  }
+
   const missing = stickers.filter((sticker) => !sticker.have);
   const duplicates = stickers.filter((sticker) => sticker.duplicates > 0);
   const missingList = buildSectionList(`FALTAM (${missing.length})`, missing, formatSharedStickerId);
@@ -437,6 +639,108 @@ export default function AlbumCopa2026App() {
     return sticker.shareId ?? sticker.id;
   }
 
+  if (authLoading) {
+    return (
+      <div className="album-app">
+        <div className="auth-shell">
+          <div className="auth-brand-panel">
+            <p className="eyebrow">Faltam Quantas?</p>
+            <h1>Carregando seu álbum</h1>
+            <div className="auth-loader" aria-label="Carregando" />
+          </div>
+          <Card className="auth-card">
+            <CardContent className="auth-content">
+              <div className="auth-card-header">
+                <p className="eyebrow">Faltam Quantas?</p>
+                <h2>Sincronizando progresso</h2>
+                <p>Estamos buscando suas figurinhas salvas na conta.</p>
+              </div>
+            </CardContent>
+          </Card>
+        </div>
+      </div>
+    );
+  }
+
+  if (!isFirebaseConfigured) {
+    return (
+      <div className="album-app">
+        <div className="auth-shell">
+          <Card className="auth-card">
+            <CardContent className="auth-content">
+              <p className="eyebrow">Configuracao pendente</p>
+              <h1>Firebase nao configurado</h1>
+              <p>Crie um arquivo .env com as variaveis do .env.example para ativar login, cadastro e salvamento na conta.</p>
+            </CardContent>
+          </Card>
+        </div>
+      </div>
+    );
+  }
+
+  if (!user) {
+    return (
+      <div className="album-app">
+        <div className="auth-shell">
+          <div className="auth-brand-panel">
+            <h1>Faltam Quantas?</h1>
+            <p>Controle de figurinhas do álbum da Copa 2026.</p>
+          </div>
+          <Card className="auth-card">
+            <CardContent className="auth-content">
+              <div>
+                <h1>{authMode === "signup" ? "Criar conta" : "Entrar"}</h1>
+                <p>Seu progresso será salvo na sua conta e sincronizado quando você fizer login.</p>
+              </div>
+
+              <form className="auth-form" onSubmit={submitAuth}>
+                <label>
+                  <span>Email</span>
+                  <input
+                    type="email"
+                    value={authForm.email}
+                    onChange={(event) => setAuthForm((current) => ({ ...current, email: event.target.value }))}
+                    required
+                  />
+                </label>
+
+                <label>
+                  <span>Senha</span>
+                  <input
+                    type="password"
+                    value={authForm.password}
+                    onChange={(event) => setAuthForm((current) => ({ ...current, password: event.target.value }))}
+                    minLength={6}
+                    required
+                  />
+                </label>
+
+                {authError && <p className="auth-error">{authError}</p>}
+
+                <Button type="submit">
+                  {authMode === "signup" ? <UserPlus size={17} /> : <LogIn size={17} />}
+                  {authMode === "signup" ? "Criar conta" : "Entrar"}
+                </Button>
+              </form>
+
+              <Button onClick={signInWithGoogle} variant="secondary" className="google-button">
+                G Entrar com Google
+              </Button>
+
+              <button
+                type="button"
+                className="auth-switch"
+                onClick={() => setAuthMode((current) => (current === "signup" ? "login" : "signup"))}
+              >
+                {authMode === "signup" ? "Ja tenho conta" : "Criar uma conta"}
+              </button>
+            </CardContent>
+          </Card>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="album-app">
       <div className="album-shell">
@@ -459,6 +763,16 @@ export default function AlbumCopa2026App() {
             </div>
           </div>
         </header>
+
+        <div className="account-bar">
+          <div>
+            <strong>{user.email ?? user.displayName}</strong>
+            <span>{saveStatus || "Salvo na conta"}</span>
+          </div>
+          <Button onClick={logout} variant="secondary">
+            <LogOut size={16} /> Sair
+          </Button>
+        </div>
 
         <section className="stats-grid">
           <StatCard label="Tenho" value={stats.have} tone="green" />
