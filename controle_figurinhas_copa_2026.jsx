@@ -11,11 +11,10 @@ import {
 } from "firebase/auth";
 import { doc, getDoc, serverTimestamp, setDoc } from "firebase/firestore";
 import {
+  ArrowLeft,
   CheckCircle2,
-  ChevronDown,
   Circle,
   Copy,
-  Download,
   FileText,
   LogIn,
   LogOut,
@@ -24,7 +23,6 @@ import {
   RotateCcw,
   Search,
   ShieldCheck,
-  Upload,
   UserPlus,
 } from "lucide-react";
 import { Card, CardContent } from "@/components/ui/card";
@@ -331,7 +329,7 @@ export default function AlbumCopa2026App() {
   const [groupFilter, setGroupFilter] = useState("Todos");
   const [teamFilter, setTeamFilter] = useState("Todas");
   const [statusFilter, setStatusFilter] = useState("Todas");
-  const [openGroups, setOpenGroups] = useState(() => new Set(GROUPS.map((group) => group.id)));
+  const [selectedTeamPrefix, setSelectedTeamPrefix] = useState("");
 
   useEffect(() => {
     if (!isFirebaseConfigured || !auth || !db) return undefined;
@@ -457,6 +455,17 @@ export default function AlbumCopa2026App() {
     return result;
   }, [filtered]);
 
+  const selectedTeamData = useMemo(() => {
+    if (!selectedTeamPrefix) return null;
+
+    for (const teams of Object.values(grouped)) {
+      const match = teams.find(({ team }) => team.prefix === selectedTeamPrefix);
+      if (match) return match;
+    }
+
+    return null;
+  }, [grouped, selectedTeamPrefix]);
+
   function updateSticker(id, patch) {
     setStickers((current) => current.map((sticker) => (sticker.id === id ? { ...sticker, ...patch } : sticker)));
   }
@@ -469,29 +478,9 @@ export default function AlbumCopa2026App() {
     updateSticker(sticker.id, { duplicates: Math.max(0, sticker.duplicates + delta), have: true });
   }
 
-  function toggleGroup(groupId) {
-    setOpenGroups((current) => {
-      const next = new Set(current);
-      if (next.has(groupId)) next.delete(groupId);
-      else next.add(groupId);
-      return next;
-    });
-  }
-
   function resetAlbum() {
     const ok = window.confirm("Tem certeza que deseja zerar todo o controle? Essa acao apaga suas figurinhas marcadas e repetidas.");
     if (ok) setStickers(buildAlbum());
-  }
-
-  function exportData() {
-    const data = JSON.stringify(stickers, null, 2);
-    const blob = new Blob([data], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = "album-copa-2026.json";
-    link.click();
-    URL.revokeObjectURL(url);
   }
 
   function exportReadableList() {
@@ -503,23 +492,6 @@ export default function AlbumCopa2026App() {
     link.download = "lista-figurinhas-copa-2026.txt";
     link.click();
     URL.revokeObjectURL(url);
-  }
-
-  function importData(event) {
-    const file = event.target.files?.[0];
-    if (!file) return;
-
-    const reader = new FileReader();
-    reader.onload = () => {
-      try {
-        const imported = JSON.parse(String(reader.result));
-        if (!Array.isArray(imported)) throw new Error("Arquivo invalido");
-        setStickers(mergeSavedWithBase(imported));
-      } catch {
-        alert("Nao foi possivel importar o arquivo.");
-      }
-    };
-    reader.readAsText(file);
   }
 
   async function submitAuth(event) {
@@ -838,58 +810,44 @@ export default function AlbumCopa2026App() {
               <Button onClick={() => copyText(duplicateList)} variant="secondary">
                 <Copy size={16} /> Copiar repetidas
               </Button>
-              <Button onClick={exportData} variant="secondary">
-                <Download size={16} /> Exportar
-              </Button>
-              <label className="import-button">
-                <Upload size={16} /> Importar
-                <input type="file" accept="application/json" onChange={importData} />
-              </label>
             </div>
           </CardContent>
         </Card>
 
-        <main className="groups-list">
-          {Object.entries(grouped).map(([groupId, teams]) => {
-            const group = GROUPS.find((item) => item.id === groupId);
-            const groupStickers = stickers.filter((sticker) => sticker.groupId === groupId);
-            const groupHave = groupStickers.filter((sticker) => sticker.have).length;
-            const groupTotal = groupStickers.length;
-            const isOpen = openGroups.has(groupId);
+        <main className={selectedTeamData ? "team-page" : "groups-list"}>
+          {selectedTeamData ? (
+            <>
+              <button type="button" onClick={() => setSelectedTeamPrefix("")} className="back-button">
+                <ArrowLeft size={18} /> Voltar para grupos
+              </button>
+              <TeamSection
+                team={selectedTeamData.team}
+                stickers={selectedTeamData.stickers}
+                onToggleHave={toggleHave}
+                onChangeDuplicate={changeDuplicate}
+              />
+            </>
+          ) : (
+            Object.entries(grouped).map(([groupId, teams]) => {
+              const group = GROUPS.find((item) => item.id === groupId);
 
-            return (
-              <Card key={groupId} className="group-card">
-                <CardContent>
-                  <button onClick={() => toggleGroup(groupId)} className="group-header">
-                    <div className="group-title">
-                      <span>{group?.label ?? `Grupo ${groupId}`}</span>
-                      <small>
-                        {groupHave}/{groupTotal} figurinhas
-                      </small>
-                    </div>
-                    <div className="group-right">
-                      <strong>{Math.round((groupHave / groupTotal) * 100)}%</strong>
-                      <ChevronDown className={isOpen ? "chevron open" : "chevron"} size={20} />
-                    </div>
-                  </button>
-
-                  {isOpen && (
-                    <div className="teams-list">
-                      {teams.map(({ team, stickers: teamStickers }) => (
-                        <TeamSection
-                          key={team.prefix}
-                          team={team}
-                          stickers={teamStickers}
-                          onToggleHave={toggleHave}
-                          onChangeDuplicate={changeDuplicate}
-                        />
-                      ))}
-                    </div>
-                  )}
-                </CardContent>
-              </Card>
-            );
-          })}
+              return (
+                <section key={groupId} className="group-section">
+                  <h2>{group?.label ?? `Grupo ${groupId}`}</h2>
+                  <div className="team-cards-grid">
+                    {teams.map(({ team, stickers: teamStickers }) => (
+                      <TeamCard
+                        key={team.prefix}
+                        team={team}
+                        stickers={teamStickers}
+                        onOpen={() => setSelectedTeamPrefix(team.prefix)}
+                      />
+                    ))}
+                  </div>
+                </section>
+              );
+            })
+          )}
         </main>
 
         <div className="reset-bar">
@@ -899,6 +857,28 @@ export default function AlbumCopa2026App() {
         </div>
       </div>
     </div>
+  );
+}
+
+function TeamCard({ team, stickers, onOpen }) {
+  const teamHave = stickers.filter((sticker) => sticker.have).length;
+  const teamTotal = stickers.length;
+  const backgroundLabel = team.prefix === "FWC" ? "★" : team.prefix === "CC" ? "Coca-Cola" : team.flag;
+  const backgroundClass = team.prefix === "CC" ? "team-card-bg logo-bg" : "team-card-bg";
+
+  return (
+    <button type="button" onClick={onOpen} className="team-card" style={{ "--team-color": team.color }}>
+      <span className={backgroundClass} aria-hidden="true">
+        {backgroundLabel}
+      </span>
+      <span className="team-card-content">
+        <span className="team-card-kicker">{team.prefix}</span>
+        <strong>{team.name}</strong>
+        <span>
+          {teamHave}/{teamTotal} figurinhas
+        </span>
+      </span>
+    </button>
   );
 }
 
